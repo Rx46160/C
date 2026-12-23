@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>กล้องบ้าน</title>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#e8edec;--ink:#14272b;--panel:#fff;--line:#b7c6c4;--go:#0b6e69;--rec:#c3362b}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1d21;--ink:#e3eeec;--panel:#182a2f;--line:#35525a;--go:#2b9d94;--rec:#ff6b5e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Leelawadee UI",sans-serif}
+main{max-width:900px;margin:auto;padding:16px}
+h1{font-size:1.4rem;margin:8px 0}
+.screen{position:relative;background:#000;aspect-ratio:16/9;border:1px solid var(--line)}
+video{width:100%;height:100%;object-fit:contain}
+#clock{position:absolute;left:10px;bottom:6px;color:#fff;font:600 14px ui-monospace,monospace;text-shadow:0 0 4px #000}
+#status{font-weight:600;margin:10px 0}
+#status.bad{color:var(--rec)}
+input,button{font:inherit;width:100%;padding:10px;margin:4px 0;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink)}
+button{background:var(--go);color:#fff;border:0;cursor:pointer}
+button.alt{background:transparent;color:var(--ink);border:1px solid var(--line)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">กล้องบ้าน</h1>
+<div id="setup">
+  <details><summary>ตั้งค่า TURN (ใช้เมื่อดูจากเน็ตมือถือไม่ได้)</summary>
+    <input id="turl" placeholder="turn:server:port">
+    <input id="tuser" placeholder="username">
+    <input id="tpass" type="password" placeholder="credential">
+  </details>
+  <button id="bCam">ใช้เครื่องนี้เป็นกล้อง</button>
+  <p>ถ้าจะดูกล้อง ให้เปิดลิงก์ที่คัดลอกจากเครื่องกล้อง</p>
+</div>
+<div id="live" hidden>
+  <div class="screen"><video id="v" autoplay playsinline muted></video><span id="clock"></span></div>
+  <p id="status"></p>
+  <div id="share" hidden><p>ลิงก์สำหรับดู ใครมีลิงก์นี้จะดูได้ ส่งให้เฉพาะคนที่ไว้ใจ</p>
+  <input id="link" readonly><button id="bCopy">คัดลอกลิงก์ดูกล้อง</button></div>
+  <button id="bStop" class="alt">หยุดและลบการตั้งค่าในเครื่องนี้</button>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id), enc=new TextEncoder();
+const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+const say=(t,bad)=>{$('status').textContent=t;$('status').className=bad?'bad':''};
+const camMode=new URLSearchParams(location.search).has('cam');
+
+async function derive(s){
+  const h=async t=>hex(await crypto.subtle.digest('SHA-256',enc.encode(t+s)));
+  return {id:'cctv-'+(await h('id')).slice(0,32),key:await h('key')};
+}
+async function sign(key,msg){
+  const k=await crypto.subtle.importKey('raw',enc.encode(key),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  return hex(await crypto.subtle.sign('HMAC',k,enc.encode(msg)));
+}
+function options(c){
+  const ice=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}];
+  if(c.turn&&c.turn.urls) ice.push(c.turn);
+  return {config:{iceServers:ice}};
+}
+function show(){
+  $('setup').hidden=true;$('live').hidden=false;
+  setInterval(()=>$('clock').textContent=new Date().toLocaleString('th-TH'),1000);
+}
+
+async function camera(c){
+  show();$('title').textContent='กำลังเป็นกล้อง';
+  let stream;
+  try{stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},frameRate:{ideal:15}},audio:false})}
+  catch(e){say('เปิดกล้องไม่ได้ ('+e.name+') อนุญาตกล้องและปิดโปรแกรมอื่นที่ใช้กล้อง',true);setTimeout(()=>location.reload(),15000);return}
+  $('v').srcObject=stream;
+  stream.getVideoTracks()[0].onended=()=>location.reload();
+  const lock=()=>navigator.wakeLock?.request('screen').catch(()=>{});
+  lock();document.addEventListener('visibilitychange',lock);
+  const peer=new Peer(c.id,options(c));
+  let viewers=0;
+  const count=()=>say('ออนไลน์ มีคนดู '+viewers+' เครื่อง');
+  peer.on('open',count);
+  peer.on('connection',conn=>{
+    const nonce=hex(crypto.getRandomValues(new Uint8Array(16)));
+    let called=false;
+    conn.on('open',()=>conn.send({nonce}));
+    conn.on('data',async d=>{
+      if(called) return;
+      if(d?.proof!==await sign(c.key,nonce)) return conn.close();
+      called=true;
+      const call=peer.call(conn.peer,stream);
+      viewers++;count();
+      conn.on('close',()=>{call.close();viewers--;count()});
+    });
+  });
+  peer.on('disconnected',()=>{say('หลุดจากเซิร์ฟเวอร์ กำลังต่อใหม่',true);setTimeout(()=>{if(!peer.destroyed)peer.reconnect()},5000)});
+  peer.on('error',e=>{say('ขัดข้อง: '+e.type+' จะลองใหม่',true);if(e.type!=='peer-unavailable')setTimeout(()=>location.reload(),15000)});
+  window.addEventListener('online',()=>location.reload());
+}
+
+function viewer(c){
+  show();$('title').textContent='ดูกล้อง';
+  let peer,timer;
+  const retry=m=>{say(m,true);clearTimeout(timer);timer=setTimeout(start,8000)};
+  function start(){
+    clearTimeout(timer);peer?.destroy();
+    say('กำลังเชื่อมต่อ');
+    const p=peer=new Peer(options(c));
+    timer=setTimeout(()=>retry('ต่อไม่ติด ตรวจลิงก์ หรือลองตั้ง TURN'),20000);
+    p.on('open',()=>{
+      const conn=p.connect(c.id,{serialization:'json'});
+      conn.on('data',async d=>conn.send({proof:await sign(c.key,d.nonce)}));
+      conn.on('close',()=>{if(p===peer)retry('กล้องตัดการเชื่อมต่อ กำลังลองใหม่')});
+    });
+    p.on('call',call=>{
+      if(call.peer!==c.id) return call.close();
+      call.answer();
+      call.on('stream',s=>{clearTimeout(timer);$('v').srcObject=s;$('v').play();say('ภาพสด')});
+      call.on('iceStateChanged',st=>{if(p===peer&&(st==='failed'||st==='disconnected'))retry('สัญญาณหลุด กำลังลองใหม่')});
+    });
+    p.on('error',e=>{if(p===peer)retry(e.type==='peer-unavailable'?'ไม่พบกล้อง (คอมปิดอยู่ หรือลิงก์เก่า)':'ขัดข้อง: '+e.type)});
+  }
+  start();
+}
+
+async function startCam(){
+  let c=JSON.parse(localStorage.getItem('cctv-cam')||'null');
+  if(!c?.secret){
+    c={secret:hex(crypto.getRandomValues(new Uint8Array(32))),turn:{urls:$('turl').value.trim(),username:$('tuser').value,credential:$('tpass').value}};
+    localStorage.setItem('cctv-cam',JSON.stringify(c));
+  }
+  history.replaceState(null,'','?cam');
+  const data=new URLSearchParams({s:c.secret});
+  if(c.turn.urls) data.set('t',JSON.stringify(c.turn));
+  $('link').value=location.origin+location.pathname+'#'+data;
+  $('share').hidden=false;
+  camera({...c,...await derive(c.secret)});
+}
+async function startView(){
+  const data=new URLSearchParams(location.hash.slice(1));
+  viewer({...await derive(data.get('s')),turn:JSON.parse(data.get('t')||'null')});
+}
+$('bCam').onclick=startCam;
+$('bCopy').onclick=()=>navigator.clipboard.writeText($('link').value).then(()=>$('bCopy').textContent='คัดลอกแล้ว');
+$('bStop').onclick=()=>{localStorage.removeItem('cctv-cam');location.href=location.pathname};
+window.addEventListener('hashchange',()=>location.reload());
+if(camMode) startCam();
+else if(new URLSearchParams(location.hash.slice(1)).get('s')) startView();
+</script>
+</body>
+</html>
